@@ -40,6 +40,41 @@ def resolve_category(name, categories):
     return name if name in categories else FALLBACK_CATEGORY
 
 
+def merchant_key(name):
+    """Comparison key for Merchant memory: no branch suffix, case or spaces."""
+    name = name or ""
+    head = name.split("สาขา")[0]
+    return "".join((head if head.strip() else name).split()).casefold()
+
+
+def remembered_category(merchant, memory_rows, categories):
+    """Category the owner chose before for this Merchant (MerchantMap rows), if still a Category."""
+    key = merchant_key(merchant)
+    if not key:
+        return None
+    for row in memory_rows:
+        name, category = (list(row) + ["", ""])[:2]
+        if merchant_key(name) == key and category in categories:
+            return category
+    return None
+
+
+def learn_category(memory_rows, merchant, *, proposed, chosen, now):
+    """What to write to MerchantMap after a confirm, if the owner changed the Category.
+
+    None, ("append", None, row) or ("update", index into memory_rows, row).
+    """
+    key = merchant_key(merchant)
+    if chosen == proposed or not key:
+        return None
+    stamp = now.astimezone(BANGKOK).isoformat()
+    for i, row in enumerate(memory_rows):
+        name = (list(row) + [""])[0]
+        if merchant_key(name) == key:
+            return ("update", i, [name, chosen, stamp])
+    return ("append", None, [merchant.strip(), chosen, stamp])
+
+
 def parse_amount(value):
     """'1,250.00', 60 or '-120' to Decimal. ValueError if not a finite number."""
     try:

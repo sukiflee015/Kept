@@ -19,8 +19,8 @@ from openai import OpenAI
 from PIL import Image
 
 from slipbot.ledger import (
-    COLUMNS, bangkok_today, confirm, edit_draft, find_duplicate, parse_ai_reply, ref_from_qr,
-    resolve_category, sheet_date, summarize, transactions_from_rows,
+    COLUMNS, bangkok_today, confirm, edit_draft, find_duplicate, learn_category, parse_ai_reply, ref_from_qr,
+    remembered_category, resolve_category, sheet_date, summarize, transactions_from_rows,
 )
 
 load_dotenv()  # before pyzbar: on Apple Silicon it finds Homebrew's zbar only via DYLD_LIBRARY_PATH from .env
@@ -56,6 +56,7 @@ class Sheet:
         self.cat = self._tab(book, "Categories", ["name", "is_expense"])
         if len(self.cat.get_all_values()) <= 1:
             self.cat.append_rows([[n, e] for n, e in DEFAULT_CATEGORIES], value_input_option="USER_ENTERED")
+        self.memory = self._tab(book, "MerchantMap", ["merchant", "category", "updated_at"])
 
     @staticmethod
     def _tab(book, title, header):
@@ -79,6 +80,19 @@ class Sheet:
     def categories(self):
         return {r[0]: str(r[1]).upper() in ("TRUE", "1") for r in self.cat.get_all_values(
             value_render_option=ValueRenderOption.unformatted)[1:] if r and r[0]}
+
+    def memory_rows(self):
+        return self.memory.get_all_values()[1:]
+
+    def remember(self, action):
+        """Carry out a learn_category() result on the MerchantMap tab."""
+        if action is None:
+            return
+        kind, index, row = action
+        if kind == "append":
+            self.memory.append_row(row, value_input_option="RAW")
+        else:  # index counts data rows; +2 for the header row and 1-based sheet rows
+            self.memory.update([row], f"A{index + 2}:C{index + 2}", value_input_option="RAW")
 
 
 def read_slip(image: bytes, mime: str, categories: list[str]):
@@ -166,6 +180,7 @@ class DraftView(discord.ui.View):
     def __init__(self, draft, image_path, image_hash, categories):
         super().__init__(timeout=None)  # a Draft lives until confirmed, cancelled or the bot restarts
         self.draft, self.image_path, self.image_hash = draft, image_path, image_hash
+        self.proposed_category = draft.category  # what the Draft first showed; a change is worth remembering
         # ponytail: Discord selects hold 25 options; more Categories than that are cut off
         self.category_select.options = [
             discord.SelectOption(label=c, default=c == draft.category) for c in categories[:25]
@@ -195,10 +210,17 @@ class DraftView(discord.ui.View):
             self._close(interaction)
             await interaction.edit_original_response(content=duplicate_text(dup), embed=None, view=None)
             return
+        now = datetime.now(timezone.utc)
         await asyncio.to_thread(
             confirm, self.draft, sheet, user_id=str(interaction.user.id),
-            image_path=str(self.image_path), image_hash=self.image_hash, now=datetime.now(timezone.utc),
+            image_path=str(self.image_path), image_hash=self.image_hash, now=now,
         )
+        try:
+            action = learn_category(await asyncio.to_thread(sheet.memory_rows), self.draft.merchant,
+                                    proposed=self.proposed_category, chosen=self.draft.category, now=now)
+            await asyncio.to_thread(sheet.remember, action)
+        except Exception as e:  # the Transaction is saved; a missed Merchant memory is not worth failing for
+            print(f"warning: could not update MerchantMap: {e}")
         self._close(interaction)
         await interaction.edit_original_response(content="✅ บันทึกแล้ว", embed=draft_embed(self.draft), view=None)
 
@@ -244,7 +266,8 @@ async def on_message(message: discord.Message):
     image_hash = hashlib.sha256(data).hexdigest()
     qr_ref = ref_from_qr(read_qr_codes(data))
     async with message.channel.typing():
-        rows, cats = await asyncio.gather(asyncio.to_thread(sheet.rows), asyncio.to_thread(sheet.categories))
+        rows, cats, memory = await asyncio.gather(
+            asyncio.to_thread(sheet.rows), asyncio.to_thread(sheet.categories), asyncio.to_thread(sheet.memory_rows))
         # Duplicate by image or QR ref is known before the AI call, so it costs nothing.
         if dup := find_duplicate(qr_ref or "", image_hash, rows):
             await message.reply(duplicate_text(dup))
@@ -255,7 +278,8 @@ async def on_message(message: discord.Message):
         except ValueError:
             await message.reply("อ่านสลิปไม่ได้ ลองส่งใหม่อีกครั้ง")
             return
-    draft = replace(draft, category=resolve_category(draft.category, cats), ref_no=qr_ref or draft.ref_no)
+    category = remembered_category(draft.merchant, memory, cats) or resolve_category(draft.category, cats)
+    draft = replace(draft, category=category, ref_no=qr_ref or draft.ref_no)
     if dup := find_duplicate(draft.ref_no, "", rows):
         await message.reply(duplicate_text(dup))
         return
