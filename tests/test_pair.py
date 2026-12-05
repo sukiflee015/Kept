@@ -101,3 +101,17 @@ def test_both_images_of_a_merged_row_are_still_caught_as_duplicates():
 
 def test_merged_draft_is_a_duplicate_if_either_of_its_images_was_recorded():
     assert find_duplicate("", "hash-new;hash-slip", [list(recorded_slip().values())])["id"] == "a1"
+
+
+def test_merged_transaction_pays_for_reading_both_images():
+    from dataclasses import replace
+
+    import pytest
+
+    slip = replace(SLIP, ai_cost_usd=0.0002)
+    receipt = replace(RECEIPT, ai_cost_usd=0.0003)
+    assert merge_pair(slip, receipt).ai_cost_usd == pytest.approx(0.0005)
+
+    recorded = {**recorded_slip(), "ai_cost_usd": 0.0002}  # Sheets returns the number
+    new = dict(zip(COLUMNS, merge_into_row(recorded, receipt, "/data/images/r.jpg", "h")))
+    assert float(new["ai_cost_usd"]) == pytest.approx(0.0005)

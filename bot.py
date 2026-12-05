@@ -21,8 +21,9 @@ from PIL import Image
 
 from slipbot.ledger import (
     COLUMNS, RECEIPT_TYPES, SLIP_TYPES, NotAReceipt, bangkok_today, confirm, edit_draft, find_duplicate,
-    find_pair, join_images, learn_category, merge_into_row, merge_pair, parse_ai_reply, ref_from_qr,
-    remembered_category, resolve_category, sheet_date, split_attachments, summarize, transactions_from_rows,
+    find_pair, join_images, learn_category, merge_into_row, merge_pair, read_with_retry, ref_from_qr,
+    remembered_category, resolve_category, sheet_date, shrink_image, split_attachments, summarize,
+    transactions_from_rows,
 )
 
 load_dotenv()  # before pyzbar: on Apple Silicon it finds Homebrew's zbar only via DYLD_LIBRARY_PATH from .env
@@ -83,6 +84,9 @@ class Sheet:
         return {r[0]: str(r[1]).upper() in ("TRUE", "1") for r in self.cat.get_all_values(
             value_render_option=ValueRenderOption.unformatted)[1:] if r and r[0]}
 
+    def has_row(self, tx_id):
+        return tx_id in self.tx.col_values(COLUMNS.index("id") + 1)
+
     def update_tx(self, tx_id, row):
         """Overwrite the Transactions row whose id is tx_id (it may have moved since it was read)."""
         ids = self.tx.col_values(COLUMNS.index("id") + 1)
@@ -104,7 +108,8 @@ class Sheet:
             self.memory.update([row], f"A{index + 2}:C{index + 2}", value_input_option="RAW")
 
 
-def read_slip(image: bytes, mime: str, categories: list[str]):
+def ask_ai(image: bytes, mime: str, categories: list[str]):
+    """One AI call for an image: (reply text, cost in USD as OpenRouter reports it)."""
     prompt = (
         "อ่านสลิป/ใบเสร็จในรูป แล้วตอบเป็น JSON เท่านั้น มีคีย์: "
         f"doc_type (หนึ่งใน: {', '.join(sorted(SLIP_TYPES | RECEIPT_TYPES))}), date (YYYY-MM-DD ตามที่พิมพ์บนสลิป), "
@@ -121,8 +126,10 @@ def read_slip(image: bytes, mime: str, categories: list[str]):
             {"type": "text", "text": prompt},
             {"type": "image_url", "image_url": {"url": url}},
         ]}],
+        extra_body={"usage": {"include": True}},  # OpenRouter then reports usage.cost in USD
     )
-    return parse_ai_reply(r.choices[0].message.content)
+    cost = float(getattr(r.usage, "cost", 0) or 0) if r.usage else 0.0
+    return r.choices[0].message.content or "", cost
 
 
 def read_qr_codes(image: bytes) -> list[str]:
@@ -148,7 +155,9 @@ def duplicate_text(row):
 def draft_embed(d):
     color = discord.Color.gold() if d.needs_review else discord.Color.blurple()
     e = discord.Embed(title=f"{d.merchant or '(ไม่ทราบร้าน)'} · {d.amount:,.2f} บาท", color=color)
-    if d.needs_review:
+    if d.doc_type == "unread":
+        e.description = "⚠️ AI อ่านรูปนี้ไม่ออก กด แก้ไข เพื่อกรอกยอด ร้าน และวันที่เอง"
+    elif d.needs_review:
         e.description = "⚠️ AI ไม่ค่อยมั่นใจ ตรวจยอดและวันที่ให้ดีก่อนยืนยัน"
     e.add_field(name="วันที่", value=f"{d.date:%Y-%m-%d} {d.time.strftime('%H:%M') if d.time else ''}".strip())
     e.add_field(name="หมวด", value=d.category or "-")
@@ -224,10 +233,17 @@ class DraftView(discord.ui.View):
             await interaction.edit_original_response(content=duplicate_text(dup), embed=None, view=None)
             return
         now = datetime.now(timezone.utc)
-        await asyncio.to_thread(
-            confirm, self.draft, sheet, user_id=str(interaction.user.id),
-            image_path=str(self.image_path), image_hash=self.image_hash, now=now,
-        )
+        try:
+            await asyncio.to_thread(
+                confirm, self.draft, sheet, user_id=str(interaction.user.id),
+                image_path=str(self.image_path), image_hash=self.image_hash, now=now,
+            )
+        except Exception as e:  # confirm already retried; keep the Draft open so the owner can press again
+            print(f"error: saving to Sheets failed: {e}")
+            await interaction.edit_original_response(
+                content="❌ บันทึกลง Google Sheets ไม่สำเร็จ (ลองแล้ว 3 ครั้ง) กดยืนยันอีกครั้งได้",
+                embed=draft_embed(self.draft), view=self)
+            return
         try:
             action = learn_category(await asyncio.to_thread(sheet.memory_rows), self.draft.merchant,
                                     proposed=self.proposed_category, chosen=self.draft.category, now=now)
@@ -347,20 +363,28 @@ async def handle_image(message, att, label):
     qr_ref = ref_from_qr(read_qr_codes(data))
     mime = att.content_type or mimetypes.guess_type(att.filename)[0] or "image/jpeg"
     async with message.channel.typing():
-        rows, cats, memory = await asyncio.gather(
-            asyncio.to_thread(sheet.rows), asyncio.to_thread(sheet.categories), asyncio.to_thread(sheet.memory_rows))
+        try:
+            rows, cats, memory = await asyncio.gather(
+                asyncio.to_thread(sheet.rows), asyncio.to_thread(sheet.categories),
+                asyncio.to_thread(sheet.memory_rows))
+        except Exception as e:
+            print(f"error: reading Sheets failed: {e}")
+            await message.reply(label + "❌ เชื่อมต่อ Google Sheets ไม่ได้ตอนนี้ ลองส่งรูปใหม่อีกสักครู่")
+            return
         # Duplicate by image or QR ref is known before the AI call, so it costs nothing.
         if dup := find_duplicate(qr_ref or "", image_hash, rows):
             await message.reply(label + duplicate_text(dup))
             return
         names = list(cats)  # read every time so new Categories apply at once
         try:
-            draft = await asyncio.to_thread(read_slip, data, mime, names)
+            small, small_mime = await asyncio.to_thread(shrink_image, data), "image/jpeg"
+        except Exception:  # Pillow can't open it (e.g. HEIC without a plugin): send it as it came
+            small, small_mime = data, mime
+        today = bangkok_today(datetime.now(timezone.utc))
+        try:
+            draft = await asyncio.to_thread(read_with_retry, lambda: ask_ai(small, small_mime, names), today=today)
         except NotAReceipt:
             await message.reply(label + "ไม่พบสลิปในรูปนี้")
-            return
-        except ValueError:
-            await message.reply(label + "อ่านสลิปไม่ได้ ลองส่งใหม่อีกครั้ง")
             return
     category = remembered_category(draft.merchant, memory, cats) or resolve_category(draft.category, cats)
     draft = replace(draft, category=category, ref_no=qr_ref or draft.ref_no)

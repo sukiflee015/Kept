@@ -1,6 +1,8 @@
 """Domain core: Drafts, Transactions and Expense summaries. No I/O here."""
 
+import io
 import json
+import time as time_module
 import uuid
 from collections import defaultdict
 import datetime as dt
@@ -8,6 +10,8 @@ from dataclasses import dataclass, replace
 from datetime import date, time, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
+
+from PIL import Image, ImageOps
 
 BUDDHIST_ERA_OFFSET = 543
 
@@ -24,6 +28,7 @@ class Draft:
     payment_method: str
     confidence: float
     note: str = ""
+    ai_cost_usd: float = 0.0
 
     @property
     def needs_review(self):
@@ -98,7 +103,20 @@ def edit_draft(draft, *, amount, merchant, date, time, note):
     )
 
 
-IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic")
+AI_IMAGE_MAX_SIDE = 1600  # ponytail: fixed; lower it if AI cost runs high, raise it if small print is misread
+
+
+def shrink_image(data, max_side=AI_IMAGE_MAX_SIDE):
+    """JPEG copy of an image, longest side at most max_side, for sending to the AI (fewer tokens)."""
+    with Image.open(io.BytesIO(data)) as img:
+        img = ImageOps.exif_transpose(img).convert("RGB")  # phone photos carry rotation in EXIF
+        img.thumbnail((max_side, max_side))  # never enlarges
+        out = io.BytesIO()
+        img.save(out, "JPEG", quality=85)
+        return out.getvalue()
+
+
+IMAGE_EXTENSIONS =(".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic")
 
 
 def split_attachments(attachments):
@@ -112,6 +130,28 @@ def split_attachments(attachments):
 
 class NotAReceipt(ValueError):
     """The image is not a slip or receipt at all (the AI said doc_type "not_receipt")."""
+
+
+def read_with_retry(ask_ai, *, today):
+    """Draft from the AI, asking a second time if the first reply is unusable.
+
+    ask_ai() returns (reply text, cost in USD). After two unusable replies, a blank Draft
+    (doc_type "unread") for the owner to fill in. NotAReceipt is final and not asked again.
+    """
+    cost = 0.0
+    for _ in range(2):
+        text, call_cost = ask_ai()
+        cost += call_cost
+        try:
+            return replace(parse_ai_reply(text), ai_cost_usd=cost)
+        except NotAReceipt:
+            raise
+        except ValueError:
+            continue
+    return Draft(
+        doc_type="unread", date=today, time=None, merchant="", amount=Decimal("0"),
+        category=FALLBACK_CATEGORY, ref_no="", payment_method="", confidence=0.0, ai_cost_usd=cost,
+    )
 
 
 def parse_ai_reply(text):
@@ -153,14 +193,29 @@ COLUMNS = [
 ]
 
 
-def confirm(draft, sheet, *, user_id, image_path, now, image_hash=""):
-    """Write a confirmed Draft to the sheet as one Transaction row."""
+SAVE_ATTEMPTS = 3
+
+
+def confirm(draft, sheet, *, user_id, image_path, now, image_hash="", pause=time_module.sleep):
+    """Write a confirmed Draft to the sheet as one Transaction row, retrying brief outages.
+
+    Before each retry the sheet is asked whether the row already landed (a timeout can hide a
+    successful write), so a retry never writes it twice. Raises the last error after SAVE_ATTEMPTS.
+    """
     row = _row(
         draft, id=uuid.uuid4().hex[:8], user_id=user_id, image_path=image_path, image_hash=image_hash,
         created_at=now.astimezone(BANGKOK).isoformat(),
     )
-    sheet.append(row)
-    return row
+    for attempt in range(1, SAVE_ATTEMPTS + 1):
+        try:
+            if attempt > 1 and sheet.has_row(row[0]):
+                return row
+            sheet.append(row)
+            return row
+        except Exception:
+            if attempt == SAVE_ATTEMPTS:
+                raise
+            pause(attempt)  # 1 s, then 2 s
 
 
 def merge_into_row(recorded, draft, image_path, image_hash):
@@ -168,7 +223,6 @@ def merge_into_row(recorded, draft, image_path, image_hash):
     merged = merge_pair(row_to_draft(recorded), draft)
     return _row(
         merged, id=recorded["id"], user_id=recorded["user_id"], created_at=recorded["created_at"],
-        ai_cost_usd=recorded["ai_cost_usd"],
         image_path=join_images(recorded["image_path"], image_path),
         image_hash=join_images(recorded["image_hash"], image_hash),
     )
@@ -187,6 +241,7 @@ def _row(draft, **extra):
         "payment_method": draft.payment_method,
         "note": draft.note,
         "confidence": str(draft.confidence),
+        "ai_cost_usd": f"{draft.ai_cost_usd:g}" if draft.ai_cost_usd else "",
         **extra,
     }
     return [values.get(c, "") for c in COLUMNS]
@@ -264,6 +319,7 @@ def row_to_draft(v):
         merchant=str(v["merchant"]), amount=parse_amount(v["amount"]), category=str(v["category"]),
         ref_no=str(v["ref_no"]), payment_method=str(v["payment_method"]),
         confidence=float(v["confidence"] or 0), note=str(v["note"]),
+        ai_cost_usd=float(v["ai_cost_usd"] or 0),
     )
 
 
@@ -295,6 +351,7 @@ def merge_pair(a, b):
         category=receipt.category,
         confidence=min(slip.confidence, receipt.confidence),
         note="; ".join(n for n in (slip.note, receipt.note) if n),
+        ai_cost_usd=slip.ai_cost_usd + receipt.ai_cost_usd,
     )
 
 

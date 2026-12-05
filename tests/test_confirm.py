@@ -1,6 +1,8 @@
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 
+import pytest
+
 from slipbot.ledger import COLUMNS, Draft, confirm
 
 NOW_UTC = datetime(2026, 12, 4, 17, 30, tzinfo=timezone.utc)  # 00:30 on 5 Dec in Bangkok
@@ -84,3 +86,60 @@ def test_transaction_columns_match_the_sheet_layout():
         "ref_no", "payment_method", "note", "confidence", "user_id",
         "image_path", "image_hash", "ai_cost_usd", "created_at",
     ]
+
+
+class FlakySheet(FakeSheet):
+    """Fails the first `failures` appends; with `lands=True` the row is written before the error (a timeout)."""
+
+    def __init__(self, failures, lands=False):
+        super().__init__()
+        self.failures, self.lands = failures, lands
+
+    def append(self, row):
+        if self.failures:
+            self.failures -= 1
+            if self.lands:
+                self.rows.append(row)
+            raise ConnectionError("Sheets API unavailable")
+        self.rows.append(row)
+
+    def has_row(self, tx_id):
+        return any(r[0] == tx_id for r in self.rows)
+
+
+def save(sheet):
+    return confirm(draft(), sheet, user_id="42", image_path="", now=NOW_UTC, pause=lambda seconds: None)
+
+
+def test_brief_sheets_outage_is_retried_without_the_owner_noticing():
+    sheet = FlakySheet(failures=2)
+
+    save(sheet)
+
+    assert len(sheet.rows) == 1
+
+
+def test_lasting_outage_is_reported_after_three_tries():
+    sheet = FlakySheet(failures=99)
+
+    with pytest.raises(ConnectionError):
+        save(sheet)
+    assert sheet.rows == []
+
+
+def test_write_that_landed_before_a_timeout_is_not_written_twice():
+    sheet = FlakySheet(failures=1, lands=True)
+
+    save(sheet)
+
+    assert len(sheet.rows) == 1
+
+
+def test_ai_cost_of_the_draft_is_saved():
+    from dataclasses import replace
+
+    sheet = FakeSheet()
+
+    confirm(replace(draft(), ai_cost_usd=0.00023), sheet, user_id="42", image_path="", now=NOW_UTC)
+
+    assert dict(zip(COLUMNS, sheet.rows[0]))["ai_cost_usd"] == "0.00023"
