@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+import hashlib
+import io
 import json
 import os
 from dataclasses import replace
@@ -14,11 +16,18 @@ from discord import app_commands
 from dotenv import load_dotenv
 from gspread.utils import DateTimeOption, ValueRenderOption
 from openai import OpenAI
+from PIL import Image
 
 from slipbot.ledger import (
-    COLUMNS, bangkok_today, confirm, edit_draft, parse_ai_reply, resolve_category, summarize,
-    transactions_from_rows,
+    COLUMNS, bangkok_today, confirm, edit_draft, find_duplicate, parse_ai_reply, ref_from_qr,
+    resolve_category, sheet_date, summarize, transactions_from_rows,
 )
+
+try:
+    from pyzbar.pyzbar import decode as zbar_decode
+except ImportError:  # zbar system library missing (e.g. `brew install zbar` not run): fall back to the AI's ref_no
+    zbar_decode = None
+    print("warning: zbar not found, QR refs disabled")
 
 load_dotenv()
 OWNER_ID = int(os.environ["OWNER_ID"])
@@ -87,6 +96,26 @@ def read_slip(image: bytes, mime: str, categories: list[str]):
     return parse_ai_reply(r.choices[0].message.content)
 
 
+def read_qr_codes(image: bytes) -> list[str]:
+    if zbar_decode is None:
+        return []
+    try:
+        with Image.open(io.BytesIO(image)) as img:
+            return [c.data.decode("utf-8", "ignore") for c in zbar_decode(img)]
+    except Exception as e:  # an unreadable image just means no QR ref; the AI still reads it
+        print(f"warning: QR read failed: {e}")
+        return []
+
+
+def duplicate_text(row):
+    try:
+        when = sheet_date(row["date"])
+    except (ValueError, TypeError):  # a hand-edited date cell
+        when = row.get("date") or "?"
+    return (f"🚫 รายการซ้ำ ไม่ได้บันทึก: บันทึกไปแล้วเมื่อ {when} · {row.get('merchant') or '-'} · "
+            f"{row.get('amount')} บาท (ref {row.get('ref_no') or '-'})")
+
+
 def draft_embed(d):
     color = discord.Color.gold() if d.needs_review else discord.Color.blurple()
     e = discord.Embed(title=f"{d.merchant or '(ไม่ทราบร้าน)'} · {d.amount:,.2f} บาท", color=color)
@@ -131,9 +160,9 @@ class EditModal(discord.ui.Modal, title="แก้ไขรายการ"):
 
 
 class DraftView(discord.ui.View):
-    def __init__(self, draft, image_path, categories):
+    def __init__(self, draft, image_path, image_hash, categories):
         super().__init__(timeout=None)  # a Draft lives until confirmed, cancelled or the bot restarts
-        self.draft, self.image_path = draft, image_path
+        self.draft, self.image_path, self.image_hash = draft, image_path, image_hash
         # ponytail: Discord selects hold 25 options; more Categories than that are cut off
         self.category_select.options = [
             discord.SelectOption(label=c, default=c == draft.category) for c in categories[:25]
@@ -157,9 +186,15 @@ class DraftView(discord.ui.View):
     @discord.ui.button(label="ยืนยัน", style=discord.ButtonStyle.success, custom_id="draft:confirm", row=1)
     async def confirm_button(self, interaction: discord.Interaction, _):
         await interaction.response.defer()
+        # Check again at confirm time: the same slip may have been confirmed from another Draft meanwhile.
+        dup = find_duplicate(self.draft.ref_no, self.image_hash, await asyncio.to_thread(sheet.rows))
+        if dup:
+            self._close(interaction)
+            await interaction.edit_original_response(content=duplicate_text(dup), embed=None, view=None)
+            return
         await asyncio.to_thread(
             confirm, self.draft, sheet, user_id=str(interaction.user.id),
-            image_path=str(self.image_path), now=datetime.now(timezone.utc),
+            image_path=str(self.image_path), image_hash=self.image_hash, now=datetime.now(timezone.utc),
         )
         self._close(interaction)
         await interaction.edit_original_response(content="✅ บันทึกแล้ว", embed=draft_embed(self.draft), view=None)
@@ -203,16 +238,25 @@ async def on_message(message: discord.Message):
     path = DATA_DIR / "images" / f"{message.id}_{att.filename}"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
+    image_hash = hashlib.sha256(data).hexdigest()
+    qr_ref = ref_from_qr(read_qr_codes(data))
     async with message.channel.typing():
-        cats = await asyncio.to_thread(sheet.categories)  # read every time so new Categories apply at once
-        names = list(cats)
+        rows, cats = await asyncio.gather(asyncio.to_thread(sheet.rows), asyncio.to_thread(sheet.categories))
+        # Duplicate by image or QR ref is known before the AI call, so it costs nothing.
+        if dup := find_duplicate(qr_ref or "", image_hash, rows):
+            await message.reply(duplicate_text(dup))
+            return
+        names = list(cats)  # read every time so new Categories apply at once
         try:
             draft = await asyncio.to_thread(read_slip, data, att.content_type, names)
         except ValueError:
             await message.reply("อ่านสลิปไม่ได้ ลองส่งใหม่อีกครั้ง")
             return
-    draft = replace(draft, category=resolve_category(draft.category, cats))
-    sent = await message.reply(embed=draft_embed(draft), view=DraftView(draft, path, names))
+    draft = replace(draft, category=resolve_category(draft.category, cats), ref_no=qr_ref or draft.ref_no)
+    if dup := find_duplicate(draft.ref_no, "", rows):
+        await message.reply(duplicate_text(dup))
+        return
+    sent = await message.reply(embed=draft_embed(draft), view=DraftView(draft, path, image_hash, names))
     LIVE_DRAFTS.add(sent.id)
 
 

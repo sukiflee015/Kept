@@ -97,7 +97,7 @@ COLUMNS = [
 ]
 
 
-def confirm(draft, sheet, *, user_id, image_path, now):
+def confirm(draft, sheet, *, user_id, image_path, now, image_hash=""):
     """Write a confirmed Draft to the sheet as one Transaction row."""
     values = {
         "id": uuid.uuid4().hex[:8],
@@ -113,6 +113,7 @@ def confirm(draft, sheet, *, user_id, image_path, now):
         "confidence": str(draft.confidence),
         "user_id": user_id,
         "image_path": image_path,
+        "image_hash": image_hash,
         "created_at": now.astimezone(BANGKOK).isoformat(),
     }
     row = [values.get(c, "") for c in COLUMNS]
@@ -127,8 +128,51 @@ class Transaction:
     category: str
 
 
+def _tlv(s):
+    """Parse an EMV-style tag(2)-length(2)-value string into {tag: value}. ValueError if malformed."""
+    out, i = {}, 0
+    while i < len(s):
+        tag, n = s[i:i + 2], int(s[i + 2:i + 4])
+        value = s[i + 4:i + 4 + n]
+        if len(value) != n:
+            raise ValueError("truncated TLV")
+        out[tag], i = value, i + 4 + n
+    return out
+
+
+def ref_from_qr(payloads):
+    """Transaction ref from a Thai bank slip-verification QR (tag 00 → subtag 02), else None."""
+    for p in payloads:
+        try:
+            ref = _tlv(_tlv(p).get("00", "")).get("02")
+        except ValueError:
+            continue
+        if ref:
+            return ref
+    return None
+
+
+def find_duplicate(ref_no, image_hash, rows):
+    """The recorded row (as a dict) this slip duplicates by ref_no or image hash, else None."""
+    ref_no, image_hash = str(ref_no).strip(), str(image_hash).strip()
+    for r in rows:
+        v = dict(zip(COLUMNS, r))
+        if (ref_no and str(v["ref_no"]).strip() == ref_no) or (
+            image_hash and str(v["image_hash"]).strip() == image_hash
+        ):
+            return v
+    return None
+
+
 def bangkok_today(now):
     return now.astimezone(BANGKOK).date()
+
+
+def sheet_date(value):
+    """Sheets returns real dates as serial days since 1899-12-30; hand-typed text stays ISO."""
+    if isinstance(value, (int, float)):
+        return SHEETS_EPOCH + timedelta(days=int(value))
+    return date.fromisoformat(value)
 
 
 def transactions_from_rows(rows):
@@ -138,10 +182,8 @@ def transactions_from_rows(rows):
         v = dict(zip(COLUMNS, r))
         if not v.get("date") or not v.get("amount"):
             continue
-        d = v["date"]
         out.append(Transaction(
-            # Sheets returns real dates as serial days since 1899-12-30; hand-typed text stays ISO
-            date=SHEETS_EPOCH + timedelta(days=int(d)) if isinstance(d, (int, float)) else date.fromisoformat(d),
+            date=sheet_date(v["date"]),
             amount=parse_amount(v["amount"]),
             category=v.get("category", ""),
         ))

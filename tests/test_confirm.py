@@ -59,6 +59,14 @@ def test_note_from_an_edited_draft_is_saved():
     assert dict(zip(COLUMNS, sheet.rows[0]))["note"] == "กับเพื่อน"
 
 
+def test_image_hash_is_saved_so_the_same_image_is_caught_later():
+    sheet = FakeSheet()
+
+    confirm(draft(), sheet, user_id="42", image_path="", image_hash="abc123", now=NOW_UTC)
+
+    assert dict(zip(COLUMNS, sheet.rows[0]))["image_hash"] == "abc123"
+
+
 def test_each_transaction_gets_its_own_short_id():
     sheet = FakeSheet()
 
