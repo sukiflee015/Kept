@@ -143,3 +143,23 @@ def test_ai_cost_of_the_draft_is_saved():
     confirm(replace(draft(), ai_cost_usd=0.00023), sheet, user_id="42", image_path="", now=NOW_UTC)
 
     assert dict(zip(COLUMNS, sheet.rows[0]))["ai_cost_usd"] == "0.00023"
+
+
+def test_ref_no_refused_by_the_database_is_not_retried():
+    from slipbot.ledger import DuplicateRef
+
+    class RefusingSheet:
+        calls = 0
+
+        def append(self, row):
+            self.calls += 1
+            raise DuplicateRef(row[COLUMNS.index("ref_no")])
+
+        def has_row(self, tx_id):
+            return False
+
+    sheet = RefusingSheet()
+
+    with pytest.raises(DuplicateRef):
+        confirm(draft(), sheet, user_id="42", image_path="", now=NOW_UTC, pause=lambda _: None)
+    assert sheet.calls == 1

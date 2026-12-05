@@ -1,10 +1,9 @@
-"""Discord bot: thin adapters around slipbot.ledger (Discord, OpenRouter, Google Sheets)."""
+"""Discord bot: thin adapters around slipbot.ledger (Discord, OpenRouter, Supabase)."""
 
 import asyncio
 import base64
 import hashlib
 import io
-import json
 import mimetypes
 import os
 from dataclasses import replace
@@ -12,17 +11,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import discord
-import gspread
 from discord import app_commands
 from dotenv import load_dotenv
-from gspread.utils import DateTimeOption, ValueRenderOption, rowcol_to_a1
 from openai import OpenAI
 from PIL import Image
+from postgrest.exceptions import APIError
+from supabase import create_client
 
 from slipbot.ledger import (
-    COLUMNS, RECEIPT_TYPES, SLIP_TYPES, NotAReceipt, bangkok_today, confirm, edit_draft, find_duplicate,
-    find_pair, join_images, learn_category, merge_into_row, merge_pair, read_with_retry, ref_from_qr,
-    remembered_category, resolve_category, sheet_date, shrink_image, split_attachments, summarize,
+    COLUMNS, RECEIPT_TYPES, SLIP_TYPES, DuplicateRef, NotAReceipt, bangkok_today, confirm, db_to_row, edit_draft, find_duplicate,
+    find_pair, insert_outcome, join_images, learn_category, merge_into_row, merge_pair, read_with_retry, ref_from_qr,
+    remembered_category, resolve_category, row_to_db, sheet_date, shrink_image, split_attachments, summarize,
     transactions_from_rows,
 )
 
@@ -37,75 +36,66 @@ OWNER_ID = int(os.environ["OWNER_ID"])
 EXPENSE_CHANNEL = os.getenv("EXPENSE_CHANNEL", "รายจ่าย")
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
 MODEL = os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash-lite")
-DEFAULT_CATEGORIES = [
-    ("อาหาร", True), ("เดินทาง", True), ("ช้อปปิ้ง", True), ("บิล/ค่าน้ำไฟ", True),
-    ("สุขภาพ", True), ("อื่น ๆ", True), ("โอนภายใน", False), ("รายรับ", False),
-]
-# Written with USER_ENTERED so amounts stay numbers for pivots; these columns must stay
-# text or Sheets turns long digit strings (ref_no, Discord ids, hex ids like "1e234567") into numbers.
-TEXT_COLUMNS = {"id", "ref_no", "user_id", "image_path", "image_hash"}
+
+DB_DOWN = "เชื่อมต่อฐานข้อมูลไม่ได้ ถ้า Supabase พักโปรเจกต์ไว้ (ไม่มีการใช้งาน 7 วัน) ให้เข้า dashboard แล้วกด Restore"
 
 ai = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=os.environ["OPENROUTER_API_KEY"])
 
 
-class Sheet:
-    def __init__(self):
-        # Railway: the key's JSON text in the env var. Local: a path to the downloaded key file also works.
-        key = os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"].strip()
-        info = json.loads(key if key.startswith("{") else Path(key).expanduser().read_text())
-        gc = gspread.service_account_from_dict(info)
-        book = gc.open_by_key(os.environ["SHEET_ID"])
-        self.tx = self._tab(book, "Transactions", COLUMNS)
-        self.cat = self._tab(book, "Categories", ["name", "is_expense"])
-        if len(self.cat.get_all_values()) <= 1:
-            self.cat.append_rows([[n, e] for n, e in DEFAULT_CATEGORIES], value_input_option="USER_ENTERED")
-        self.memory = self._tab(book, "MerchantMap", ["merchant", "category", "updated_at"])
+class Store:
+    """Transactions, Categories and Merchant memory in Supabase Postgres, as rows the core reads."""
 
-    @staticmethod
-    def _tab(book, title, header):
-        try:
-            return book.worksheet(title)
-        except gspread.WorksheetNotFound:
-            ws = book.add_worksheet(title, rows=1000, cols=len(header))
-            ws.append_row(header)
-            return ws
+    PAGE = 1000  # PostgREST returns at most this many rows per request
+
+    def __init__(self):
+        self.db = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"])
 
     def append(self, row):
-        cells = [f"'{v}" if c in TEXT_COLUMNS and v else v for c, v in zip(COLUMNS, row)]
-        self.tx.append_row(cells, value_input_option="USER_ENTERED")
+        try:
+            self.db.table("transactions").insert(row_to_db(row)).execute()
+        except APIError as e:
+            outcome = insert_outcome(e.code, e.message or "")
+            if outcome == "saved":  # an earlier attempt got through before its reply was lost
+                return
+            if outcome == "duplicate":
+                raise DuplicateRef(row[COLUMNS.index("ref_no")]) from e
+            raise
 
     def rows(self):
-        return self.tx.get_all_values(
-            value_render_option=ValueRenderOption.unformatted,
-            date_time_render_option=DateTimeOption.serial_number,
-        )[1:]
-
-    def categories(self):
-        return {r[0]: str(r[1]).upper() in ("TRUE", "1") for r in self.cat.get_all_values(
-            value_render_option=ValueRenderOption.unformatted)[1:] if r and r[0]}
+        out, start = [], 0
+        while True:
+            page = (self.db.table("transactions").select("*").order("created_at").order("id")
+                    .range(start, start + self.PAGE - 1).execute().data)
+            out += [db_to_row(r) for r in page]
+            if len(page) < self.PAGE:
+                return out
+            start += self.PAGE
 
     def has_row(self, tx_id):
-        return tx_id in self.tx.col_values(COLUMNS.index("id") + 1)
+        return bool(self.db.table("transactions").select("id").eq("id", tx_id).execute().data)
 
     def update_tx(self, tx_id, row):
-        """Overwrite the Transactions row whose id is tx_id (it may have moved since it was read)."""
-        ids = self.tx.col_values(COLUMNS.index("id") + 1)
-        n = ids.index(tx_id) + 1  # ValueError if the row was deleted meanwhile
-        cells = [f"'{v}" if c in TEXT_COLUMNS and v else v for c, v in zip(COLUMNS, row)]
-        self.tx.update([cells], f"A{n}:{rowcol_to_a1(n, len(COLUMNS))}", value_input_option="USER_ENTERED")
+        """Overwrite the transaction tx_id. ValueError if it was deleted meanwhile."""
+        if not self.db.table("transactions").update(row_to_db(row)).eq("id", tx_id).execute().data:
+            raise ValueError(f"transaction {tx_id} not found")
+
+    def categories(self):
+        return {r["name"]: r["is_expense"] for r in self.db.table("categories").select("*").execute().data}
 
     def memory_rows(self):
-        return self.memory.get_all_values()[1:]
+        data = self.db.table("merchant_map").select("*").order("merchant").execute().data
+        return [[r["merchant"], r["category"], r["updated_at"]] for r in data]
 
     def remember(self, action):
-        """Carry out a learn_category() result on the MerchantMap tab."""
+        """Carry out a learn_category() result on merchant_map."""
         if action is None:
             return
-        kind, index, row = action
+        kind, index, (merchant, category, stamp) = action
+        record = {"merchant": merchant, "category": category, "updated_at": stamp}
         if kind == "append":
-            self.memory.append_row(row, value_input_option="RAW")
-        else:  # index counts data rows; +2 for the header row and 1-based sheet rows
-            self.memory.update([row], f"A{index + 2}:C{index + 2}", value_input_option="RAW")
+            self.db.table("merchant_map").insert(record).execute()
+        else:  # index is into memory_rows(), read just before; its merchant is the key
+            self.db.table("merchant_map").update(record).eq("merchant", merchant).execute()
 
 
 def ask_ai(image: bytes, mime: str, categories: list[str]):
@@ -145,7 +135,7 @@ def read_qr_codes(image: bytes) -> list[str]:
 
 def duplicate_text(row):
     try:
-        when = sheet_date(row["date"])
+        when = sheet_date(row.get("date"))
     except (ValueError, TypeError):  # a hand-edited date cell
         when = row.get("date") or "?"
     return (f"🚫 รายการซ้ำ ไม่ได้บันทึก: บันทึกไปแล้วเมื่อ {when} · {row.get('merchant') or '-'} · "
@@ -226,28 +216,31 @@ class DraftView(discord.ui.View):
     @discord.ui.button(label="ยืนยัน", style=discord.ButtonStyle.success, custom_id="draft:confirm", row=1)
     async def confirm_button(self, interaction: discord.Interaction, _):
         await interaction.response.defer()
-        # Check again at confirm time: the same slip may have been confirmed from another Draft meanwhile.
-        dup = find_duplicate(self.draft.ref_no, self.image_hash, await asyncio.to_thread(sheet.rows))
+        now = datetime.now(timezone.utc)
+        try:
+            # Check again at confirm time: the same slip may have been confirmed from another Draft meanwhile.
+            dup = find_duplicate(self.draft.ref_no, self.image_hash, await asyncio.to_thread(db.rows))
+            if not dup:
+                await asyncio.to_thread(
+                    confirm, self.draft, db, user_id=str(interaction.user.id),
+                    image_path=str(self.image_path), image_hash=self.image_hash, now=now,
+                )
+        except DuplicateRef:  # the ref_no index caught what the check above missed (a race)
+            dup = find_duplicate(self.draft.ref_no, "", await asyncio.to_thread(db.rows)) or {"ref_no": self.draft.ref_no}
+        except Exception as e:  # confirm already retried; keep the Draft open so the owner can press again
+            print(f"error: saving to Supabase failed: {e}")
+            await interaction.edit_original_response(
+                content=f"❌ บันทึกไม่สำเร็จ (ลองแล้ว 3 ครั้ง) กดยืนยันอีกครั้งได้\n{DB_DOWN}",
+                embed=draft_embed(self.draft), view=self)
+            return
         if dup:
             self._close(interaction)
             await interaction.edit_original_response(content=duplicate_text(dup), embed=None, view=None)
             return
-        now = datetime.now(timezone.utc)
         try:
-            await asyncio.to_thread(
-                confirm, self.draft, sheet, user_id=str(interaction.user.id),
-                image_path=str(self.image_path), image_hash=self.image_hash, now=now,
-            )
-        except Exception as e:  # confirm already retried; keep the Draft open so the owner can press again
-            print(f"error: saving to Sheets failed: {e}")
-            await interaction.edit_original_response(
-                content="❌ บันทึกลง Google Sheets ไม่สำเร็จ (ลองแล้ว 3 ครั้ง) กดยืนยันอีกครั้งได้",
-                embed=draft_embed(self.draft), view=self)
-            return
-        try:
-            action = learn_category(await asyncio.to_thread(sheet.memory_rows), self.draft.merchant,
+            action = learn_category(await asyncio.to_thread(db.memory_rows), self.draft.merchant,
                                     proposed=self.proposed_category, chosen=self.draft.category, now=now)
-            await asyncio.to_thread(sheet.remember, action)
+            await asyncio.to_thread(db.remember, action)
         except Exception as e:  # the Transaction is saved; a missed Merchant memory is not worth failing for
             print(f"warning: could not update MerchantMap: {e}")
         self._close(interaction)
@@ -307,9 +300,14 @@ class PairView(discord.ui.View):
             await interaction.response.defer()
             row = merge_into_row(self.other, draft, str(image_path), image_hash)
             try:
-                await asyncio.to_thread(sheet.update_tx, self.other["id"], row)
+                await asyncio.to_thread(db.update_tx, self.other["id"], row)
             except ValueError:
                 await interaction.edit_original_response(content="รายการเดิมถูกลบไปแล้ว บันทึกใบนี้แยก", view=None)
+                await show_draft(*self.args)
+                return
+            except Exception as e:
+                print(f"error: merging in Supabase failed: {e}")
+                await interaction.edit_original_response(content=f"❌ รวมไม่สำเร็จ {DB_DOWN} บันทึกใบนี้แยกได้", view=None)
                 await show_draft(*self.args)
                 return
             await interaction.edit_original_response(
@@ -327,7 +325,7 @@ intents = discord.Intents.default()
 intents.message_content = True
 client = discord.Client(intents=intents)
 tree = app_commands.CommandTree(client)
-sheet: Sheet
+db: Store
 
 
 @client.event
@@ -365,11 +363,11 @@ async def handle_image(message, att, label):
     async with message.channel.typing():
         try:
             rows, cats, memory = await asyncio.gather(
-                asyncio.to_thread(sheet.rows), asyncio.to_thread(sheet.categories),
-                asyncio.to_thread(sheet.memory_rows))
+                asyncio.to_thread(db.rows), asyncio.to_thread(db.categories),
+                asyncio.to_thread(db.memory_rows))
         except Exception as e:
-            print(f"error: reading Sheets failed: {e}")
-            await message.reply(label + "❌ เชื่อมต่อ Google Sheets ไม่ได้ตอนนี้ ลองส่งรูปใหม่อีกสักครู่")
+            print(f"error: reading Supabase failed: {e}")
+            await message.reply(label + f"❌ {DB_DOWN} แล้วส่งรูปใหม่อีกครั้ง")
             return
         # Duplicate by image or QR ref is known before the AI call, so it costs nothing.
         if dup := find_duplicate(qr_ref or "", image_hash, rows):
@@ -419,7 +417,12 @@ async def today_cmd(interaction: discord.Interaction):
         await interaction.response.send_message("ใช้ได้เฉพาะเจ้าของ", ephemeral=True)
         return
     await interaction.response.defer()
-    rows, cats = await asyncio.gather(asyncio.to_thread(sheet.rows), asyncio.to_thread(sheet.categories))
+    try:
+        rows, cats = await asyncio.gather(asyncio.to_thread(db.rows), asyncio.to_thread(db.categories))
+    except Exception as e:
+        print(f"error: reading Supabase failed: {e}")
+        await interaction.followup.send(f"❌ {DB_DOWN}")
+        return
     day = bangkok_today(datetime.now(timezone.utc))
     totals = summarize(transactions_from_rows(rows), cats, day, day)
     lines = [f"{c}: {v:,.2f}" for c, v in sorted(totals.items(), key=lambda kv: -kv[1])]
@@ -430,5 +433,5 @@ async def today_cmd(interaction: discord.Interaction):
 
 
 if __name__ == "__main__":
-    sheet = Sheet()
+    db = Store()
     client.run(os.environ["DISCORD_TOKEN"])

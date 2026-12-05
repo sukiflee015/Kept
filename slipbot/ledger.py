@@ -196,6 +196,10 @@ COLUMNS = [
 SAVE_ATTEMPTS = 3
 
 
+class DuplicateRef(Exception):
+    """The store refused the row because its ref_no is already recorded."""
+
+
 def confirm(draft, sheet, *, user_id, image_path, now, image_hash="", pause=time_module.sleep):
     """Write a confirmed Draft to the sheet as one Transaction row, retrying brief outages.
 
@@ -212,6 +216,8 @@ def confirm(draft, sheet, *, user_id, image_path, now, image_hash="", pause=time
                 return row
             sheet.append(row)
             return row
+        except DuplicateRef:
+            raise
         except Exception:
             if attempt == SAVE_ATTEMPTS:
                 raise
@@ -288,6 +294,32 @@ def find_duplicate(ref_no, image_hash, rows):
         v = dict(zip(COLUMNS, r))
         if (ref_no and str(v["ref_no"]).strip() == ref_no) or (wanted & hashes(v["image_hash"])):
             return v
+    return None
+
+
+def db_to_row(record):
+    """A transactions row from Postgres (dict, nulls as None) as a list in COLUMNS order."""
+    return ["" if record.get(c) is None else str(record[c]) for c in COLUMNS]
+
+
+def row_to_db(row):
+    """A list in COLUMNS order as a record for Postgres: blank cells become NULL."""
+    return {c: (v if v != "" else None) for c, v in zip(COLUMNS, row)}
+
+
+UNIQUE_VIOLATION = "23505"
+REF_NO_INDEX = "transactions_ref_no_unique"  # name used in supabase/schema.sql
+
+
+def insert_outcome(code, message):
+    """What a failed insert into transactions means: "saved" (the id is already there, so an
+    earlier attempt got through), "duplicate" (the ref_no is already recorded), or None (a real error)."""
+    if code != UNIQUE_VIOLATION:
+        return None
+    if REF_NO_INDEX in message:
+        return "duplicate"
+    if "transactions_pkey" in message:
+        return "saved"
     return None
 
 
