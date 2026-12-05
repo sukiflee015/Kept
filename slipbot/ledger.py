@@ -134,8 +134,28 @@ COLUMNS = [
 
 def confirm(draft, sheet, *, user_id, image_path, now, image_hash=""):
     """Write a confirmed Draft to the sheet as one Transaction row."""
+    row = _row(
+        draft, id=uuid.uuid4().hex[:8], user_id=user_id, image_path=image_path, image_hash=image_hash,
+        created_at=now.astimezone(BANGKOK).isoformat(),
+    )
+    sheet.append(row)
+    return row
+
+
+def merge_into_row(recorded, draft, image_path, image_hash):
+    """The recorded row (dict by COLUMNS) rewritten as the merge of itself and a new Draft's document."""
+    merged = merge_pair(row_to_draft(recorded), draft)
+    return _row(
+        merged, id=recorded["id"], user_id=recorded["user_id"], created_at=recorded["created_at"],
+        ai_cost_usd=recorded["ai_cost_usd"],
+        image_path=join_images(recorded["image_path"], image_path),
+        image_hash=join_images(recorded["image_hash"], image_hash),
+    )
+
+
+def _row(draft, **extra):
+    """A Draft as a sheet row in COLUMNS order; extra fills id, user_id, images, created_at…"""
     values = {
-        "id": uuid.uuid4().hex[:8],
         "date": draft.date.isoformat(),
         "time": draft.time.strftime("%H:%M") if draft.time else "",
         "doc_type": draft.doc_type,
@@ -146,14 +166,9 @@ def confirm(draft, sheet, *, user_id, image_path, now, image_hash=""):
         "payment_method": draft.payment_method,
         "note": draft.note,
         "confidence": str(draft.confidence),
-        "user_id": user_id,
-        "image_path": image_path,
-        "image_hash": image_hash,
-        "created_at": now.astimezone(BANGKOK).isoformat(),
+        **extra,
     }
-    row = [values.get(c, "") for c in COLUMNS]
-    sheet.append(row)
-    return row
+    return [values.get(c, "") for c in COLUMNS]
 
 
 @dataclass
@@ -189,12 +204,13 @@ def ref_from_qr(payloads):
 
 def find_duplicate(ref_no, image_hash, rows):
     """The recorded row (as a dict) this slip duplicates by ref_no or image hash, else None."""
-    ref_no, image_hash = str(ref_no).strip(), str(image_hash).strip()
+    def hashes(value):  # a merged Slip–receipt pair holds two, ';'-separated
+        return {h.strip() for h in str(value).split(";")} - {""}
+
+    ref_no, wanted = str(ref_no).strip(), hashes(image_hash)
     for r in rows:
         v = dict(zip(COLUMNS, r))
-        if (ref_no and str(v["ref_no"]).strip() == ref_no) or (
-            image_hash and str(v["image_hash"]).strip() == image_hash
-        ):
+        if (ref_no and str(v["ref_no"]).strip() == ref_no) or (wanted & hashes(v["image_hash"])):
             return v
     return None
 
@@ -208,6 +224,78 @@ def sheet_date(value):
     if isinstance(value, (int, float)):
         return SHEETS_EPOCH + timedelta(days=int(value))
     return date.fromisoformat(value)
+
+
+def sheet_time(value):
+    """Sheets returns real times as a fraction of a day; hand-typed text stays HH:MM."""
+    if value in ("", None):
+        return None
+    if isinstance(value, (int, float)):
+        minutes = round(value * 24 * 60) % (24 * 60)
+        return time(minutes // 60, minutes % 60)
+    return time.fromisoformat(value)
+
+
+def row_to_draft(v):
+    """A recorded row (dict by COLUMNS) as a Draft, so it can be paired and merged."""
+    return Draft(
+        doc_type=str(v["doc_type"]), date=sheet_date(v["date"]), time=sheet_time(v["time"]),
+        merchant=str(v["merchant"]), amount=parse_amount(v["amount"]), category=str(v["category"]),
+        ref_no=str(v["ref_no"]), payment_method=str(v["payment_method"]),
+        confidence=float(v["confidence"] or 0), note=str(v["note"]),
+    )
+
+
+SLIP_TYPES = {"slip_transfer", "bill_payment", "e_wallet", "card_slip"}  # proof of payment
+RECEIPT_TYPES = {"receipt", "tax_invoice", "online_order", "handwritten_bill"}  # what was bought
+PAIR_WINDOW = timedelta(minutes=10)
+
+
+def _side(doc_type):
+    return "slip" if doc_type in SLIP_TYPES else "receipt" if doc_type in RECEIPT_TYPES else None
+
+
+def _is_pair(a, b):
+    if not (a.time and b.time) or a.amount != b.amount:
+        return False
+    if {_side(a.doc_type), _side(b.doc_type)} != {"slip", "receipt"}:
+        return False
+    gap = dt.datetime.combine(a.date, a.time) - dt.datetime.combine(b.date, b.time)
+    return abs(gap) <= PAIR_WINDOW
+
+
+def merge_pair(a, b):
+    """One Draft from a Slip–receipt pair: Merchant and Category from the receipt, the rest from the slip."""
+    slip, receipt = (a, b) if _side(a.doc_type) == "slip" else (b, a)
+    return replace(
+        slip,
+        doc_type=f"{slip.doc_type}+{receipt.doc_type}",  # no longer a single side, so never paired again
+        merchant=receipt.merchant or slip.merchant,
+        category=receipt.category,
+        confidence=min(slip.confidence, receipt.confidence),
+        note="; ".join(n for n in (slip.note, receipt.note) if n),
+    )
+
+
+def join_images(*values):
+    """Image paths or hashes of a merged Transaction, ';'-separated."""
+    return ";".join(v for v in values if v)
+
+
+def find_pair(draft, *, drafts, rows):
+    """The other half of a Slip–receipt pair: ("draft", Draft), ("row", row dict) or None."""
+    for other in drafts:
+        if _is_pair(draft, other):
+            return ("draft", other)
+    for r in rows:
+        v = dict(zip(COLUMNS, r))
+        try:
+            other = row_to_draft(v)
+        except (ValueError, TypeError):  # a hand-edited row we can't read is simply not a candidate
+            continue
+        if _is_pair(draft, other):
+            return ("row", v)
+    return None
 
 
 def transactions_from_rows(rows):

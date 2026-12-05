@@ -14,12 +14,13 @@ import discord
 import gspread
 from discord import app_commands
 from dotenv import load_dotenv
-from gspread.utils import DateTimeOption, ValueRenderOption
+from gspread.utils import DateTimeOption, ValueRenderOption, rowcol_to_a1
 from openai import OpenAI
 from PIL import Image
 
 from slipbot.ledger import (
-    COLUMNS, bangkok_today, confirm, edit_draft, find_duplicate, learn_category, parse_ai_reply, ref_from_qr,
+    COLUMNS, RECEIPT_TYPES, SLIP_TYPES, bangkok_today, confirm, edit_draft, find_duplicate, find_pair,
+    join_images, learn_category, merge_into_row, merge_pair, parse_ai_reply, ref_from_qr,
     remembered_category, resolve_category, sheet_date, summarize, transactions_from_rows,
 )
 
@@ -81,6 +82,13 @@ class Sheet:
         return {r[0]: str(r[1]).upper() in ("TRUE", "1") for r in self.cat.get_all_values(
             value_render_option=ValueRenderOption.unformatted)[1:] if r and r[0]}
 
+    def update_tx(self, tx_id, row):
+        """Overwrite the Transactions row whose id is tx_id (it may have moved since it was read)."""
+        ids = self.tx.col_values(COLUMNS.index("id") + 1)
+        n = ids.index(tx_id) + 1  # ValueError if the row was deleted meanwhile
+        cells = [f"'{v}" if c in TEXT_COLUMNS and v else v for c, v in zip(COLUMNS, row)]
+        self.tx.update([cells], f"A{n}:{rowcol_to_a1(n, len(COLUMNS))}", value_input_option="USER_ENTERED")
+
     def memory_rows(self):
         return self.memory.get_all_values()[1:]
 
@@ -97,7 +105,8 @@ class Sheet:
 
 def read_slip(image: bytes, mime: str, categories: list[str]):
     prompt = (
-        "อ่านสลิป/ใบเสร็จในรูป แล้วตอบเป็น JSON เท่านั้น มีคีย์: doc_type, date (YYYY-MM-DD ตามที่พิมพ์บนสลิป), "
+        "อ่านสลิป/ใบเสร็จในรูป แล้วตอบเป็น JSON เท่านั้น มีคีย์: "
+        f"doc_type (หนึ่งใน: {', '.join(sorted(SLIP_TYPES | RECEIPT_TYPES))}), date (YYYY-MM-DD ตามที่พิมพ์บนสลิป), "
         "time (HH:MM), merchant (ชื่อร้านมาตรฐาน ตัดชื่อสาขา; สลิปโอนใช้ชื่อผู้รับ), amount (ตัวเลข), "
         f"category (เลือกจาก: {', '.join(categories)}), ref_no, payment_method, confidence (0-1)"
     )
@@ -193,6 +202,7 @@ class DraftView(discord.ui.View):
         # Keep the id in LIVE_DRAFTS: on_interaction runs alongside this callback and would
         # otherwise answer the same click a second time. The closed message has no buttons left.
         self.stop()
+        OPEN_DRAFTS.pop(interaction.message.id, None)
 
     @discord.ui.select(placeholder="เปลี่ยนหมวด", custom_id="draft:category", row=0)
     async def category_select(self, interaction: discord.Interaction, select: discord.ui.Select):
@@ -232,6 +242,66 @@ class DraftView(discord.ui.View):
     async def cancel_button(self, interaction: discord.Interaction, _):
         self._close(interaction)
         await interaction.response.edit_message(content="ยกเลิกแล้ว ไม่ได้บันทึก", embed=None, view=None)
+
+
+# Drafts waiting for confirm, by message id: a new document may pair with one of them.
+OPEN_DRAFTS: dict[int, DraftView] = {}
+
+
+async def show_draft(message, draft, image_path, image_hash, categories):
+    view = DraftView(draft, image_path, image_hash, categories)
+    sent = await message.reply(embed=draft_embed(draft), view=view)
+    LIVE_DRAFTS.add(sent.id)
+    OPEN_DRAFTS[sent.id] = view
+
+
+class PairView(discord.ui.View):
+    """Asks whether a new document and its other half (a Draft or a recorded row) are one purchase."""
+
+    def __init__(self, message, draft, image_path, image_hash, categories, match):
+        super().__init__(timeout=None)
+        self.args = (message, draft, image_path, image_hash, categories)
+        self.kind, self.other = match
+        # Track a Draft by its message: the owner may edit it (a new Draft object) while we ask.
+        self.other_id = next((i for i, v in OPEN_DRAFTS.items() if v.draft is self.other), None)
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        return interaction.user.id == OWNER_ID
+
+    @discord.ui.button(label="รวมเป็นรายการเดียว", style=discord.ButtonStyle.success, custom_id="draft:pair-merge")
+    async def merge_button(self, interaction: discord.Interaction, _):
+        self.stop()
+        message, draft, image_path, image_hash, _cats = self.args
+        if self.kind == "draft":
+            other_id, other = self.other_id, OPEN_DRAFTS.get(self.other_id)
+            if other is None:  # that Draft was confirmed or cancelled while we asked
+                await interaction.response.edit_message(content="ร่างอีกใบปิดไปแล้ว บันทึกใบนี้แยก", view=None)
+                await show_draft(*self.args)
+                return
+            other.draft = merge_pair(other.draft, draft)
+            other.image_path = join_images(str(other.image_path), str(image_path))
+            other.image_hash = join_images(other.image_hash, image_hash)
+            other_msg = await message.channel.fetch_message(other_id)
+            await other_msg.edit(content="🔗 รวมสลิปและใบเสร็จแล้ว", embed=draft_embed(other.draft))
+            await interaction.response.edit_message(content="รวมเข้ากับร่างด้านบนแล้ว กดยืนยันที่ร่างนั้น", view=None)
+        else:
+            await interaction.response.defer()
+            row = merge_into_row(self.other, draft, str(image_path), image_hash)
+            try:
+                await asyncio.to_thread(sheet.update_tx, self.other["id"], row)
+            except ValueError:
+                await interaction.edit_original_response(content="รายการเดิมถูกลบไปแล้ว บันทึกใบนี้แยก", view=None)
+                await show_draft(*self.args)
+                return
+            await interaction.edit_original_response(
+                content=f"🔗 รวมเข้ากับรายการที่บันทึกแล้ว ({row[COLUMNS.index('merchant')]} · {draft.amount:,.2f} บาท)",
+                view=None)
+
+    @discord.ui.button(label="ไม่รวม บันทึกแยก", style=discord.ButtonStyle.secondary, custom_id="draft:pair-keep")
+    async def keep_button(self, interaction: discord.Interaction, _):
+        self.stop()
+        await interaction.response.edit_message(content="บันทึกแยก", view=None)
+        await show_draft(*self.args)
 
 
 intents = discord.Intents.default()
@@ -283,8 +353,16 @@ async def on_message(message: discord.Message):
     if dup := find_duplicate(draft.ref_no, "", rows):
         await message.reply(duplicate_text(dup))
         return
-    sent = await message.reply(embed=draft_embed(draft), view=DraftView(draft, path, image_hash, names))
-    LIVE_DRAFTS.add(sent.id)
+    if match := find_pair(draft, drafts=[v.draft for v in OPEN_DRAFTS.values()], rows=rows):
+        kind, other = match
+        where = "ร่างที่ยังไม่ยืนยัน" if kind == "draft" else "รายการที่บันทึกแล้ว"
+        name = other.merchant if kind == "draft" else other["merchant"]
+        sent = await message.reply(
+            f"รูปนี้น่าจะเป็นการซื้อครั้งเดียวกับ{where} ({name or '-'} · {draft.amount:,.2f} บาท) รวมเป็นรายการเดียวไหม?",
+            view=PairView(message, draft, path, image_hash, names, match))
+        LIVE_DRAFTS.add(sent.id)
+        return
+    await show_draft(message, draft, path, image_hash, names)
 
 
 @client.event
