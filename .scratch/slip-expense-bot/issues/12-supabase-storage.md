@@ -16,7 +16,7 @@
 - **region**: Southeast Asia (Singapore) ส่วน ticket 10 ต้องตั้ง Railway ให้อยู่ region เอเชียด้วย
 - **ลบโค้ดของ Sheets ทิ้งทั้งหมด** ได้แก่ class `Sheet`, `gspread` และค่า `GOOGLE_SERVICE_ACCOUNT_JSON` ถ้าต้องการกลับมาใช้ ดูได้จาก git history ส่วน `sheet_date` ยังเก็บไว้ เพราะรับวันที่แบบ ISO ได้
 - ไม่ต้องย้ายข้อมูล เพราะยังไม่มีข้อมูลจริงใน Sheets
-- **backup**: แพ็กเกจฟรีไม่มี backup อัตโนมัติ ให้ทำ CSV dump รายวันแยกเป็น ticket 13 ใบนี้ใส่แค่ความเสี่ยงไว้ในเอกสารขอบเขต
+- **backup**: แพ็กเกจฟรีไม่มี backup อัตโนมัติ เจ้าของยอมรับความเสี่ยงนี้และไม่ทำฟีเจอร์ backup ถ้าต้องการสำรองข้อมูล ให้ Export CSV จาก Table Editor เอง (ticket 13 เรื่อง CSV dump รายวันถูกยกเลิกแล้ว)
 - เหตุผลของการเปลี่ยนอยู่ใน `docs/adr/0001-supabase-instead-of-google-sheets.md`
 
 **Blocked by:** None (can start immediately) ใบนี้เปลี่ยนเนื้อหาของ ticket 10 ด้วย เพราะขั้นตอนตั้งค่า Google Service Account จะไม่ต้องใช้แล้ว แต่ต้องตั้งค่า Supabase แทน
