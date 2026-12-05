@@ -23,13 +23,13 @@ from slipbot.ledger import (
     resolve_category, sheet_date, summarize, transactions_from_rows,
 )
 
+load_dotenv()  # before pyzbar: on Apple Silicon it finds Homebrew's zbar only via DYLD_LIBRARY_PATH from .env
 try:
     from pyzbar.pyzbar import decode as zbar_decode
 except ImportError:  # zbar system library missing (e.g. `brew install zbar` not run): fall back to the AI's ref_no
     zbar_decode = None
     print("warning: zbar not found, QR refs disabled")
 
-load_dotenv()
 OWNER_ID = int(os.environ["OWNER_ID"])
 EXPENSE_CHANNEL = os.getenv("EXPENSE_CHANNEL", "รายจ่าย")
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
@@ -47,7 +47,10 @@ ai = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=os.environ["OPENROU
 
 class Sheet:
     def __init__(self):
-        gc = gspread.service_account_from_dict(json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]))
+        # Railway: the key's JSON text in the env var. Local: a path to the downloaded key file also works.
+        key = os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"].strip()
+        info = json.loads(key if key.startswith("{") else Path(key).expanduser().read_text())
+        gc = gspread.service_account_from_dict(info)
         book = gc.open_by_key(os.environ["SHEET_ID"])
         self.tx = self._tab(book, "Transactions", COLUMNS)
         self.cat = self._tab(book, "Categories", ["name", "is_expense"])
