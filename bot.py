@@ -5,6 +5,7 @@ import base64
 import hashlib
 import io
 import json
+import mimetypes
 import os
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -19,9 +20,9 @@ from openai import OpenAI
 from PIL import Image
 
 from slipbot.ledger import (
-    COLUMNS, RECEIPT_TYPES, SLIP_TYPES, bangkok_today, confirm, edit_draft, find_duplicate, find_pair,
-    join_images, learn_category, merge_into_row, merge_pair, parse_ai_reply, ref_from_qr,
-    remembered_category, resolve_category, sheet_date, summarize, transactions_from_rows,
+    COLUMNS, RECEIPT_TYPES, SLIP_TYPES, NotAReceipt, bangkok_today, confirm, edit_draft, find_duplicate,
+    find_pair, join_images, learn_category, merge_into_row, merge_pair, parse_ai_reply, ref_from_qr,
+    remembered_category, resolve_category, sheet_date, split_attachments, summarize, transactions_from_rows,
 )
 
 load_dotenv()  # before pyzbar: on Apple Silicon it finds Homebrew's zbar only via DYLD_LIBRARY_PATH from .env
@@ -108,7 +109,9 @@ def read_slip(image: bytes, mime: str, categories: list[str]):
         "อ่านสลิป/ใบเสร็จในรูป แล้วตอบเป็น JSON เท่านั้น มีคีย์: "
         f"doc_type (หนึ่งใน: {', '.join(sorted(SLIP_TYPES | RECEIPT_TYPES))}), date (YYYY-MM-DD ตามที่พิมพ์บนสลิป), "
         "time (HH:MM), merchant (ชื่อร้านมาตรฐาน ตัดชื่อสาขา; สลิปโอนใช้ชื่อผู้รับ), amount (ตัวเลข), "
-        f"category (เลือกจาก: {', '.join(categories)}), ref_no, payment_method, confidence (0-1)"
+        f"category (เลือกจาก: {', '.join(categories)}), ref_no, payment_method, confidence (0-1). "
+        "โอนเข้าบัญชีตัวเองหรือเติมเงิน e-Wallet ให้ category เป็น โอนภายใน; เงินเข้าจากคนอื่นให้เป็น รายรับ. "
+        'ถ้ารูปไม่ใช่สลิปหรือใบเสร็จเลย ให้ตอบ {"doc_type": "not_receipt"} เท่านั้น'
     )
     url = f"data:{mime};base64,{base64.b64encode(image).decode()}"
     r = ai.chat.completions.create(
@@ -248,9 +251,9 @@ class DraftView(discord.ui.View):
 OPEN_DRAFTS: dict[int, DraftView] = {}
 
 
-async def show_draft(message, draft, image_path, image_hash, categories):
+async def show_draft(message, draft, image_path, image_hash, categories, label=""):
     view = DraftView(draft, image_path, image_hash, categories)
-    sent = await message.reply(embed=draft_embed(draft), view=view)
+    sent = await message.reply(content=label or None, embed=draft_embed(draft), view=view)
     LIVE_DRAFTS.add(sent.id)
     OPEN_DRAFTS[sent.id] = view
 
@@ -258,9 +261,9 @@ async def show_draft(message, draft, image_path, image_hash, categories):
 class PairView(discord.ui.View):
     """Asks whether a new document and its other half (a Draft or a recorded row) are one purchase."""
 
-    def __init__(self, message, draft, image_path, image_hash, categories, match):
+    def __init__(self, message, draft, image_path, image_hash, categories, match, label=""):
         super().__init__(timeout=None)
-        self.args = (message, draft, image_path, image_hash, categories)
+        self.args = (message, draft, image_path, image_hash, categories, label)
         self.kind, self.other = match
         # Track a Draft by its message: the owner may edit it (a new Draft object) while we ask.
         self.other_id = next((i for i, v in OPEN_DRAFTS.items() if v.draft is self.other), None)
@@ -271,7 +274,7 @@ class PairView(discord.ui.View):
     @discord.ui.button(label="รวมเป็นรายการเดียว", style=discord.ButtonStyle.success, custom_id="draft:pair-merge")
     async def merge_button(self, interaction: discord.Interaction, _):
         self.stop()
-        message, draft, image_path, image_hash, _cats = self.args
+        message, draft, image_path, image_hash, _cats, _label = self.args
         if self.kind == "draft":
             other_id, other = self.other_id, OPEN_DRAFTS.get(self.other_id)
             if other is None:  # that Draft was confirmed or cancelled while we asked
@@ -325,44 +328,56 @@ async def on_message(message: discord.Message):
         return
     if message.guild and getattr(message.channel, "name", "") != EXPENSE_CHANNEL:
         return
-    images = [a for a in message.attachments if (a.content_type or "").startswith("image/")]
-    if not images:
-        return
-    att = images[0]  # ponytail: first image only; one Draft per image is ticket 06
+    images, unsupported = split_attachments(message.attachments)
+    if unsupported:
+        names = ", ".join(a.filename for a in unsupported)
+        await message.reply(f"รับเฉพาะไฟล์รูป ไม่ได้อ่าน: {names} (ถ้าเป็น PDF ให้แคปหน้าจอแล้วส่งเป็นรูป)")
+    # One at a time, in order: a later image then sees an earlier one's Draft and can pair with it.
+    for i, att in enumerate(images, 1):
+        label = f"รูปที่ {i}/{len(images)}: " if len(images) > 1 else ""
+        await handle_image(message, att, label)
+
+
+async def handle_image(message, att, label):
     data = await att.read()
     path = DATA_DIR / "images" / f"{message.id}_{att.filename}"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     image_hash = hashlib.sha256(data).hexdigest()
     qr_ref = ref_from_qr(read_qr_codes(data))
+    mime = att.content_type or mimetypes.guess_type(att.filename)[0] or "image/jpeg"
     async with message.channel.typing():
         rows, cats, memory = await asyncio.gather(
             asyncio.to_thread(sheet.rows), asyncio.to_thread(sheet.categories), asyncio.to_thread(sheet.memory_rows))
         # Duplicate by image or QR ref is known before the AI call, so it costs nothing.
         if dup := find_duplicate(qr_ref or "", image_hash, rows):
-            await message.reply(duplicate_text(dup))
+            await message.reply(label + duplicate_text(dup))
             return
         names = list(cats)  # read every time so new Categories apply at once
         try:
-            draft = await asyncio.to_thread(read_slip, data, att.content_type, names)
+            draft = await asyncio.to_thread(read_slip, data, mime, names)
+        except NotAReceipt:
+            await message.reply(label + "ไม่พบสลิปในรูปนี้")
+            return
         except ValueError:
-            await message.reply("อ่านสลิปไม่ได้ ลองส่งใหม่อีกครั้ง")
+            await message.reply(label + "อ่านสลิปไม่ได้ ลองส่งใหม่อีกครั้ง")
             return
     category = remembered_category(draft.merchant, memory, cats) or resolve_category(draft.category, cats)
     draft = replace(draft, category=category, ref_no=qr_ref or draft.ref_no)
     if dup := find_duplicate(draft.ref_no, "", rows):
-        await message.reply(duplicate_text(dup))
+        await message.reply(label + duplicate_text(dup))
         return
     if match := find_pair(draft, drafts=[v.draft for v in OPEN_DRAFTS.values()], rows=rows):
         kind, other = match
         where = "ร่างที่ยังไม่ยืนยัน" if kind == "draft" else "รายการที่บันทึกแล้ว"
         name = other.merchant if kind == "draft" else other["merchant"]
         sent = await message.reply(
-            f"รูปนี้น่าจะเป็นการซื้อครั้งเดียวกับ{where} ({name or '-'} · {draft.amount:,.2f} บาท) รวมเป็นรายการเดียวไหม?",
-            view=PairView(message, draft, path, image_hash, names, match))
+            f"{label}รูปนี้น่าจะเป็นการซื้อครั้งเดียวกับ{where} ({name or '-'} · {draft.amount:,.2f} บาท) "
+            "รวมเป็นรายการเดียวไหม?",
+            view=PairView(message, draft, path, image_hash, names, match, label))
         LIVE_DRAFTS.add(sent.id)
         return
-    await show_draft(message, draft, path, image_hash, names)
+    await show_draft(message, draft, path, image_hash, names, label)
 
 
 @client.event

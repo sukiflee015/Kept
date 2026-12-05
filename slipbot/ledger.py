@@ -98,10 +98,31 @@ def edit_draft(draft, *, amount, merchant, date, time, note):
     )
 
 
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic")
+
+
+def split_attachments(attachments):
+    """(images to read, unsupported files) from message attachments, keeping their order."""
+    images, unsupported = [], []
+    for a in attachments:
+        is_image = (a.content_type or "").startswith("image/") or a.filename.lower().endswith(IMAGE_EXTENSIONS)
+        (images if is_image else unsupported).append(a)
+    return images, unsupported
+
+
+class NotAReceipt(ValueError):
+    """The image is not a slip or receipt at all (the AI said doc_type "not_receipt")."""
+
+
 def parse_ai_reply(text):
-    """Turn the AI's JSON reply for one image into a Draft. ValueError if unusable."""
+    """Turn the AI's JSON reply for one image into a Draft.
+
+    NotAReceipt if the image is no slip at all; ValueError if the reply is unusable.
+    """
     try:
         r = json.loads(text)
+        if isinstance(r, dict) and r.get("doc_type") == "not_receipt":
+            raise NotAReceipt("not a slip or receipt")
         amount = parse_amount(r["amount"])
         y, m, dd = (int(p) for p in r["date"].split("-"))
         if y > 2400:  # Buddhist Era; convert before building the date (leap years differ)

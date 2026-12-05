@@ -55,3 +55,18 @@ def test_missing_amount_is_rejected():
 def test_reply_that_is_not_json_is_rejected():
     with pytest.raises(ValueError):
         parse_ai_reply("ขออภัย อ่านไม่ออก")
+
+
+def test_photo_that_is_not_a_slip_is_reported_as_such():
+    from slipbot.ledger import NotAReceipt
+
+    with pytest.raises(NotAReceipt):
+        parse_ai_reply(json.dumps({"doc_type": "not_receipt", "amount": None, "date": None}))
+
+
+def test_unreadable_slip_is_not_mistaken_for_a_non_slip():
+    from slipbot.ledger import NotAReceipt
+
+    with pytest.raises(ValueError) as e:
+        parse_ai_reply(reply(amount=None))
+    assert not isinstance(e.value, NotAReceipt)
