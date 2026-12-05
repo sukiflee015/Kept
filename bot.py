@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import os
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,7 +15,10 @@ from dotenv import load_dotenv
 from gspread.utils import DateTimeOption, ValueRenderOption
 from openai import OpenAI
 
-from slipbot.ledger import COLUMNS, bangkok_today, confirm, parse_ai_reply, summarize, transactions_from_rows
+from slipbot.ledger import (
+    COLUMNS, bangkok_today, confirm, edit_draft, parse_ai_reply, resolve_category, summarize,
+    transactions_from_rows,
+)
 
 load_dotenv()
 OWNER_ID = int(os.environ["OWNER_ID"])
@@ -84,28 +88,90 @@ def read_slip(image: bytes, mime: str, categories: list[str]):
 
 
 def draft_embed(d):
-    e = discord.Embed(title=f"{d.merchant or '(ไม่ทราบร้าน)'} · {d.amount:,.2f} บาท", color=discord.Color.blurple())
-    e.add_field(name="วันที่", value=f"{d.date:%Y-%m-%d} {d.time or ''}".strip())
+    color = discord.Color.gold() if d.needs_review else discord.Color.blurple()
+    e = discord.Embed(title=f"{d.merchant or '(ไม่ทราบร้าน)'} · {d.amount:,.2f} บาท", color=color)
+    if d.needs_review:
+        e.description = "⚠️ AI ไม่ค่อยมั่นใจ ตรวจยอดและวันที่ให้ดีก่อนยืนยัน"
+    e.add_field(name="วันที่", value=f"{d.date:%Y-%m-%d} {d.time.strftime('%H:%M') if d.time else ''}".strip())
     e.add_field(name="หมวด", value=d.category or "-")
     e.add_field(name="ช่องทาง", value=d.payment_method or "-")
+    if d.note:
+        e.add_field(name="โน้ต", value=d.note, inline=False)
     e.set_footer(text=f"{d.doc_type} · confidence {d.confidence:.2f} · ref {d.ref_no or '-'}")
     return e
 
 
-class DraftView(discord.ui.View):
-    def __init__(self, draft, image_path):
-        super().__init__(timeout=None)  # a Draft lives until confirmed or the bot restarts
-        self.draft, self.image_path = draft, image_path
+# Message ids of Drafts still held in memory; buttons on any other Draft message are stale.
+LIVE_DRAFTS: set[int] = set()
 
-    @discord.ui.button(label="ยืนยัน", style=discord.ButtonStyle.success)
+
+class EditModal(discord.ui.Modal, title="แก้ไขรายการ"):
+    def __init__(self, view):
+        super().__init__()
+        self.view, d = view, view.draft
+        self.amount = discord.ui.TextInput(label="ยอด (ติดลบได้ ถ้าเป็นคืนเงิน)", default=str(d.amount))
+        self.merchant = discord.ui.TextInput(label="ร้าน", default=d.merchant, required=False)
+        self.date = discord.ui.TextInput(label="วันที่ (YYYY-MM-DD)", default=d.date.isoformat())
+        self.time = discord.ui.TextInput(label="เวลา (HH:MM)", default=d.time.strftime("%H:%M") if d.time else "", required=False)
+        self.note = discord.ui.TextInput(label="โน้ต", default=d.note, required=False, style=discord.TextStyle.paragraph)
+        for item in (self.amount, self.merchant, self.date, self.time, self.note):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            self.view.draft = edit_draft(
+                self.view.draft, amount=self.amount.value, merchant=self.merchant.value,
+                date=self.date.value, time=self.time.value, note=self.note.value,
+            )
+        except ValueError:
+            await interaction.response.send_message(
+                "รูปแบบไม่ถูกต้อง: ยอดต้องเป็นตัวเลข วันที่ YYYY-MM-DD เวลา HH:MM ลองกดแก้ไขอีกครั้ง", ephemeral=True)
+            return
+        await interaction.response.edit_message(embed=draft_embed(self.view.draft), view=self.view)
+
+
+class DraftView(discord.ui.View):
+    def __init__(self, draft, image_path, categories):
+        super().__init__(timeout=None)  # a Draft lives until confirmed, cancelled or the bot restarts
+        self.draft, self.image_path = draft, image_path
+        # ponytail: Discord selects hold 25 options; more Categories than that are cut off
+        self.category_select.options = [
+            discord.SelectOption(label=c, default=c == draft.category) for c in categories[:25]
+        ]
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        return interaction.user.id == OWNER_ID
+
+    def _close(self, interaction):
+        # Keep the id in LIVE_DRAFTS: on_interaction runs alongside this callback and would
+        # otherwise answer the same click a second time. The closed message has no buttons left.
+        self.stop()
+
+    @discord.ui.select(placeholder="เปลี่ยนหมวด", custom_id="draft:category", row=0)
+    async def category_select(self, interaction: discord.Interaction, select: discord.ui.Select):
+        self.draft = replace(self.draft, category=select.values[0])
+        for o in select.options:
+            o.default = o.label == self.draft.category
+        await interaction.response.edit_message(embed=draft_embed(self.draft), view=self)
+
+    @discord.ui.button(label="ยืนยัน", style=discord.ButtonStyle.success, custom_id="draft:confirm", row=1)
     async def confirm_button(self, interaction: discord.Interaction, _):
         await interaction.response.defer()
         await asyncio.to_thread(
             confirm, self.draft, sheet, user_id=str(interaction.user.id),
             image_path=str(self.image_path), now=datetime.now(timezone.utc),
         )
-        self.stop()
-        await interaction.edit_original_response(content="✅ บันทึกแล้ว", view=None)
+        self._close(interaction)
+        await interaction.edit_original_response(content="✅ บันทึกแล้ว", embed=draft_embed(self.draft), view=None)
+
+    @discord.ui.button(label="แก้ไข", style=discord.ButtonStyle.primary, custom_id="draft:edit", row=1)
+    async def edit_button(self, interaction: discord.Interaction, _):
+        await interaction.response.send_modal(EditModal(self))
+
+    @discord.ui.button(label="ยกเลิก", style=discord.ButtonStyle.secondary, custom_id="draft:cancel", row=1)
+    async def cancel_button(self, interaction: discord.Interaction, _):
+        self._close(interaction)
+        await interaction.response.edit_message(content="ยกเลิกแล้ว ไม่ได้บันทึก", embed=None, view=None)
 
 
 intents = discord.Intents.default()
@@ -138,13 +204,25 @@ async def on_message(message: discord.Message):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     async with message.channel.typing():
-        cats = list((await asyncio.to_thread(sheet.categories)).keys())
+        cats = await asyncio.to_thread(sheet.categories)  # read every time so new Categories apply at once
+        names = list(cats)
         try:
-            draft = await asyncio.to_thread(read_slip, data, att.content_type, cats)
+            draft = await asyncio.to_thread(read_slip, data, att.content_type, names)
         except ValueError:
             await message.reply("อ่านสลิปไม่ได้ ลองส่งใหม่อีกครั้ง")
             return
-    await message.reply(embed=draft_embed(draft), view=DraftView(draft, path))
+    draft = replace(draft, category=resolve_category(draft.category, cats))
+    sent = await message.reply(embed=draft_embed(draft), view=DraftView(draft, path, names))
+    LIVE_DRAFTS.add(sent.id)
+
+
+@client.event
+async def on_interaction(interaction: discord.Interaction):
+    # Draft buttons whose Draft was lost in a restart: nothing else answers them, so say so.
+    custom_id = (interaction.data or {}).get("custom_id", "")
+    if (interaction.type == discord.InteractionType.component and custom_id.startswith("draft:")
+            and interaction.message and interaction.message.id not in LIVE_DRAFTS):
+        await interaction.response.edit_message(content="ร่างนี้หมดอายุแล้ว (บอทรีสตาร์ต) ส่งรูปใหม่อีกครั้ง", view=None)
 
 
 @tree.command(name="today", description="สรุปรายจ่ายวันนี้แยกตามหมวด")

@@ -49,6 +49,16 @@ def test_confirming_a_draft_writes_one_transaction_row():
     assert row["created_at"] == "2026-12-05T00:30:00+07:00"
 
 
+def test_note_from_an_edited_draft_is_saved():
+    from dataclasses import replace
+
+    sheet = FakeSheet()
+
+    confirm(replace(draft(), note="กับเพื่อน"), sheet, user_id="42", image_path="", now=NOW_UTC)
+
+    assert dict(zip(COLUMNS, sheet.rows[0]))["note"] == "กับเพื่อน"
+
+
 def test_each_transaction_gets_its_own_short_id():
     sheet = FakeSheet()
 

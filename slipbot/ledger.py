@@ -3,7 +3,8 @@
 import json
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass
+import datetime as dt
+from dataclasses import dataclass, replace
 from datetime import date, time, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
@@ -22,13 +23,51 @@ class Draft:
     ref_no: str
     payment_method: str
     confidence: float
+    note: str = ""
+
+    @property
+    def needs_review(self):
+        return self.confidence < LOW_CONFIDENCE
+
+
+FALLBACK_CATEGORY = "อื่น ๆ"
+LOW_CONFIDENCE = 0.8
+
+
+def resolve_category(name, categories):
+    """The Category to use: name if it is in the Categories tab, else the fallback."""
+    name = (name or "").strip()
+    return name if name in categories else FALLBACK_CATEGORY
+
+
+def parse_amount(value):
+    """'1,250.00', 60 or '-120' to Decimal. ValueError if not a finite number."""
+    try:
+        amount = Decimal(str(value).replace(",", "").strip())
+    except InvalidOperation as e:
+        raise ValueError(f"not an amount: {value!r}") from e
+    if not amount.is_finite():
+        raise ValueError(f"not an amount: {value!r}")
+    return amount
+
+
+def edit_draft(draft, *, amount, merchant, date, time, note):
+    """Apply the owner's Modal input to a Draft. ValueError on unreadable input."""
+    return replace(
+        draft,
+        amount=parse_amount(amount),
+        merchant=merchant.strip(),
+        date=dt.date.fromisoformat(date.strip()),
+        time=dt.time.fromisoformat(time.strip()) if time.strip() else None,
+        note=note.strip(),
+    )
 
 
 def parse_ai_reply(text):
     """Turn the AI's JSON reply for one image into a Draft. ValueError if unusable."""
     try:
         r = json.loads(text)
-        amount = Decimal(str(r["amount"]).replace(",", ""))
+        amount = parse_amount(r["amount"])
         y, m, dd = (int(p) for p in r["date"].split("-"))
         if y > 2400:  # Buddhist Era; convert before building the date (leap years differ)
             y -= BUDDHIST_ERA_OFFSET
@@ -70,6 +109,7 @@ def confirm(draft, sheet, *, user_id, image_path, now):
         "category": draft.category,
         "ref_no": draft.ref_no,
         "payment_method": draft.payment_method,
+        "note": draft.note,
         "confidence": str(draft.confidence),
         "user_id": user_id,
         "image_path": image_path,
@@ -102,7 +142,7 @@ def transactions_from_rows(rows):
         out.append(Transaction(
             # Sheets returns real dates as serial days since 1899-12-30; hand-typed text stays ISO
             date=SHEETS_EPOCH + timedelta(days=int(d)) if isinstance(d, (int, float)) else date.fromisoformat(d),
-            amount=Decimal(str(v["amount"]).replace(",", "")),
+            amount=parse_amount(v["amount"]),
             category=v.get("category", ""),
         ))
     return out
